@@ -1,0 +1,41 @@
+# Runs the test suite (node --test) on every push and pull request.
+# Windows is the platform AlecaLocal actually runs on; Linux is a quick second opinion.
+# Node 18 is the minimum the README promises; the others are the LTS lines still supported.
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch: # adds a "Run workflow" button in the Actions tab
+
+# The tests only read the code, so the job gets no write access to the repo
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run that's still going
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false # let every combination finish, so one failure doesn't hide the others
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: [18, 22, 24, 26]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+
+      # No npm install: AlecaLocal has no dependencies.
+      # The tests stub fetch, so nothing here talks to warframe.market or the wiki.
+      - run: node --test
