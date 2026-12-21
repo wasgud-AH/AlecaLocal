@@ -1,6 +1,6 @@
 'use strict';
 // AlecaLocal: decrypts AlecaFrame's local data and serves a GUI on 127.0.0.1.
-// Usage: node server.js [--port 8787] [--dir <AlecaFrame folder>] [--no-open] [--no-market] [--no-wiki]
+// Usage: node server.js [--port 8787] [--dir <AlecaFrame folder>] [--data <folder>] [--no-open] [--no-market] [--no-wiki]
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -12,14 +12,16 @@ const { Market } = require('./lib/market');
 const sell = require('./lib/sell');
 const { itemDetails } = require('./lib/details');
 const { searchItems } = require('./lib/catalog');
+const { Settings, SettingsError } = require('./lib/settings');
 const detailCache = {};
 const { Wiki, pageFor } = require('./lib/wiki');
-const wiki = new Wiki(path.join(__dirname, 'data'));
 
 const args = process.argv.slice(2);
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
 const PORT = Number(arg('--port', process.env.PORT || 8787));
 const ALECA_DIR = arg('--dir', process.env.ALECA_DIR || path.join(process.env.LOCALAPPDATA || '', 'AlecaFrame'));
+// Settings and the price and wiki caches
+const DATA = path.resolve(arg('--data', process.env.ALECA_DATA || path.join(__dirname, 'data')));
 const PUBLIC = path.join(__dirname, 'public');
 const LAST = path.join(ALECA_DIR, 'lastData.dat');
 const DELTAS = path.join(ALECA_DIR, 'deltas.dat');
@@ -29,8 +31,11 @@ let state = { model: null, error: null, raw: {} };
 const clients = new Set();
 const broadcast = msg => { for (const res of clients) res.write(`data: ${JSON.stringify(msg)}\n\n`); };
 
+const wiki = new Wiki(DATA);
+const settings = new Settings(path.join(DATA, 'settings.json'));
+
 const NO_MARKET = args.includes('--no-market');
-const market = new Market(path.join(__dirname, 'data'), status => broadcast({ type: 'market', status }));
+const market = new Market(DATA, status => broadcast({ type: 'market', status }));
 let sellCands = [];
 let marketReady = null;
 
@@ -94,6 +99,56 @@ function send(res, code, body, type = 'application/json; charset=utf-8', extra =
 
 // Blocks DNS rebinding: a web page whose domain resolves to 127.0.0.1 still sends its own Host header
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+const ALLOWED_ORIGINS = new Set([...ALLOWED_HOSTS].map(h => `http://${h}`));
+
+// The Host check doesn't stop an ordinary form or fetch from another website: it reaches
+// 127.0.0.1 with a valid Host. Browsers say where such a request came from, so requests that
+// change anything must come from AlecaLocal's own page (or from no page at all, e.g. curl).
+function sameOrigin(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const origin = req.headers.origin;
+  return !origin || ALLOWED_ORIGINS.has(origin);
+}
+
+// Checks a request that changes state; sends the refusal and returns false if it isn't allowed
+function allowChange(req, res) {
+  if (req.method !== 'POST') { send(res, 405, JSON.stringify({ error: 'use POST' }), undefined, { Allow: 'POST' }); return false; }
+  if (!sameOrigin(req)) { send(res, 403, JSON.stringify({ error: 'cross-site request refused' })); return false; }
+  return true;
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', c => {
+      size += c.length;
+      // Keep reading and dropping the rest, so the 413 reply still reaches the page
+      if (size > limit) return reject(Object.assign(new Error('request too large'), { status: 413 }));
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function saveSettings(req, res) {
+  // Requiring JSON also means another site's page can't send this without a CORS preflight, which is never granted
+  if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(res, 415, JSON.stringify({ error: 'expected application/json' }));
+  let patch;
+  try {
+    patch = JSON.parse(await readBody(req, 512 * 1024));
+  } catch (e) {
+    return send(res, e.status || 400, JSON.stringify({ error: e.status ? e.message : 'invalid JSON' }));
+  }
+  try {
+    send(res, 200, JSON.stringify(settings.update(patch)));
+  } catch (e) {
+    if (!(e instanceof SettingsError)) console.error('Saving settings failed:', e.message);
+    send(res, e instanceof SettingsError ? 400 : 500, JSON.stringify({ error: e.message }));
+  }
+}
 
 const server = http.createServer((req, res) => {
   if (!ALLOWED_HOSTS.has(req.headers.host)) return send(res, 403, 'forbidden', 'text/plain');
@@ -104,7 +159,16 @@ const server = http.createServer((req, res) => {
     if (!state.model) return send(res, 503, JSON.stringify({ error: state.error || 'not loaded' }));
     return send(res, 200, JSON.stringify(state.model));
   }
-  if (p === '/api/reload') { reload('manual', url.searchParams.has('db')); return send(res, 200, JSON.stringify({ ok: !state.error, error: state.error })); }
+  if (p === '/api/settings') {
+    if (req.method === 'GET') return send(res, 200, JSON.stringify(settings.all()));
+    if (allowChange(req, res)) saveSettings(req, res);
+    return;
+  }
+  if (p === '/api/reload') {
+    if (!allowChange(req, res)) return;
+    reload('manual', url.searchParams.has('db'));
+    return send(res, 200, JSON.stringify({ ok: !state.error, error: state.error }));
+  }
   if (p === '/api/item') {
     if (!state.model || !db) return send(res, 503, JSON.stringify({ error: 'not loaded' }));
     const un = (url.searchParams.get('un') || '').replace(/#set$/, '');
@@ -131,7 +195,12 @@ const server = http.createServer((req, res) => {
     }));
   }
   // Clearing marketReady lets loadIndex fetch a new item list once its 24 h cache is stale
-  if (p === '/api/sell/refresh') { marketReady = null; refreshMarket(true); return send(res, 200, '{"ok":true}'); }
+  if (p === '/api/sell/refresh') {
+    if (!allowChange(req, res)) return;
+    marketReady = null;
+    refreshMarket(true);
+    return send(res, 200, '{"ok":true}');
+  }
   if (p === '/api/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
     res.write('retry: 3000\n\n');
@@ -161,6 +230,7 @@ const server = http.createServer((req, res) => {
 });
 
 console.log('AlecaFrame folder:', ALECA_DIR);
+console.log('Settings and caches:', DATA);
 reload('startup');
 server.listen(PORT, '127.0.0.1', () => {
   const u = `http://127.0.0.1:${PORT}/`;

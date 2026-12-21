@@ -7,20 +7,69 @@ const TABS = [
   ['starchart', 'Star Chart'], ['recent', 'Recent Gains'],
 ];
 
+// Per-browser preferences (the open tab) stay in localStorage
 const store = {
   get(k, d) { try { const v = localStorage.getItem('al.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('al.' + k, JSON.stringify(v)); } catch {} },
 };
 
+// Settings worth keeping live in data/settings.json on the server, so they survive a change of
+// browser, port or address. Saves are batched and sent a moment after the last change.
+const SHARED = ['widgets', 'filters', 'images'];
+const settings = {
+  pending: {},
+  timer: null,
+
+  async load() {
+    const r = await fetch('/api/settings');
+    const s = await r.json();
+    if (!r.ok) throw new Error(s.error || r.statusText);
+    // One-time move of settings saved by older versions in this browser's localStorage
+    if (!SHARED.some(k => k in s) && !store.get('migrated', false)) {
+      const old = {};
+      for (const k of SHARED) { const v = store.get(k, null); if (v != null) old[k] = v; }
+      Object.assign(s, old);
+      this.pending = old;
+      // If the copy fails, it's tried again on the next visit
+      if (await this.flush()) store.set('migrated', true);
+    }
+    return s;
+  },
+
+  set(k, v) {
+    this.pending[k] = v;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.flush(), 300);
+  },
+
+  // Returns whether everything pending was saved. keepalive lets the request finish while the page unloads.
+  async flush(keepalive = false) {
+    clearTimeout(this.timer);
+    const sent = this.pending;
+    if (!Object.keys(sent).length) return true;
+    this.pending = {};
+    try {
+      const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sent), keepalive });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+      return true;
+    } catch (e) {
+      this.pending = { ...sent, ...this.pending }; // keep them for the next save; newer changes win
+      status('Could not save settings: ' + e.message, true);
+      return false;
+    }
+  },
+};
+addEventListener('pagehide', () => settings.flush(true));
+
 const S = {
   model: null,
   tab: store.get('tab', 'overview'),
   q: '',
-  images: store.get('images', true),
-  f: store.get('filters', {}), // per-tab filter state
+  images: true, // the shared settings are filled in from the server before the first render
+  f: {}, // per-tab filter state
   sort: {},
   sell: null, // { rows, status } from /api/sell
-  widgets: store.get('widgets', []), // tracked items on Overview: [{ un, name, image, goal }]
+  widgets: [], // tracked items on Overview: [{ un, name, image, goal }]
 };
 
 const $ = s => document.querySelector(s);
@@ -31,7 +80,7 @@ const fdate = t => (t ? new Date(t).toLocaleString() : '—');
 const match = (...xs) => !S.q || xs.some(x => String(x ?? '').toLowerCase().includes(S.q));
 
 function filt(key, def) { const t = S.f[S.tab] || {}; return key in t ? t[key] : def; }
-function setFilt(key, val) { S.f[S.tab] = { ...(S.f[S.tab] || {}), [key]: val }; store.set('filters', S.f); render(); }
+function setFilt(key, val) { S.f[S.tab] = { ...(S.f[S.tab] || {}), [key]: val }; settings.set('filters', S.f); render(); }
 
 function img(url, label) {
   if (S.images && url) return `<img loading="lazy" src="${esc(url)}" alt="" onerror="this.outerHTML='<div class=thumb>${esc((label || '?')[0])}</div>'">`;
@@ -161,7 +210,7 @@ function widgetRow(m) {
 }
 
 function saveWidgets(focusIdx) {
-  store.set('widgets', S.widgets);
+  settings.set('widgets', S.widgets);
   render();
   if (focusIdx != null) { const el = document.querySelector(`[data-widx="${focusIdx}"]`); if (el) el.focus(); }
 }
@@ -657,7 +706,7 @@ function render() {
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-tab],[data-f],[data-sort],#csvMastery,#refreshPrices');
   if (!t) return;
-  if (t.id === 'refreshPrices') { t.disabled = true; fetch('/api/sell/refresh').then(() => setTimeout(loadSell, 500)); return; }
+  if (t.id === 'refreshPrices') { t.disabled = true; fetch('/api/sell/refresh', { method: 'POST' }).then(() => setTimeout(loadSell, 500)); return; }
   if (t.dataset.tab) {
     S.tab = t.dataset.tab; store.set('tab', S.tab); window.scrollTo(0, 0);
     if (S.tab === 'sell') loadSell();
@@ -679,9 +728,8 @@ document.addEventListener('change', e => {
 });
 let qTimer;
 $('#search').addEventListener('input', e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.q = e.target.value.trim().toLowerCase(); render(); }, 120); });
-$('#imgToggle').checked = S.images;
-$('#imgToggle').addEventListener('change', e => { S.images = e.target.checked; store.set('images', S.images); render(); });
-$('#reloadBtn').addEventListener('click', async () => { status('Reloading…'); await fetch('/api/reload'); load(); });
+$('#imgToggle').addEventListener('change', e => { S.images = e.target.checked; settings.set('images', S.images); render(); });
+$('#reloadBtn').addEventListener('click', async () => { status('Reloading…'); await fetch('/api/reload', { method: 'POST' }); load(); });
 
 function status(msg, err) { const el = $('#status'); el.textContent = msg; el.className = err ? 'err' : ''; }
 
@@ -709,8 +757,20 @@ es.onmessage = ev => {
   if (d.error) return status('Reload failed: ' + d.error, true);
   // Full page reload on new data so every counter is rebuilt from scratch; keep the scroll position
   try { sessionStorage.setItem('al.y', scrollY); } catch {}
-  location.reload();
+  settings.flush(true).then(() => location.reload());
 };
 
-render();
-load();
+async function start() {
+  render();
+  try {
+    const s = await settings.load();
+    if (Array.isArray(s.widgets)) S.widgets = s.widgets;
+    if (s.filters) S.f = s.filters;
+    if (typeof s.images === 'boolean') S.images = s.images;
+  } catch (e) {
+    status('Could not load settings: ' + e.message, true);
+  }
+  $('#imgToggle').checked = S.images;
+  load();
+}
+start();
