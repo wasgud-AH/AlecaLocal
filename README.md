@@ -17,8 +17,13 @@ environment variables). `aleca-key.json` is gitignored.
 Then double-click `start.bat`, or:
 
 ```
-node server.js [--port 8787] [--dir "C:\path\to\AlecaFrame"] [--no-open]
+node server.js [--port 8787] [--dir "C:\path\to\AlecaFrame"] [--data "C:\path\to\folder"] [--no-open]
 ```
+
+Your settings (tracked items, filters, the Images toggle) are saved in `data/settings.json`, so they stay the same
+whichever browser or address you open AlecaLocal in. Settings that older versions kept in the browser are moved there
+the first time you open the page. `--data` (or the `ALECA_DATA` environment variable) puts the settings and the
+price and wiki caches in another folder.
 
 Run the tests with `node --test`.
 
@@ -26,7 +31,7 @@ The page refreshes by itself whenever AlecaFrame rewrites its data (after the ga
 
 ## Tabs
 
-- **Overview**: tracked-item widgets (pick any resource, e.g. Moonflesh, set an optional goal, drag or Alt+←/→ to reorder; saved in this browser), MR, currencies, forma, foundry timers, boosters, last mission, focus, intrinsics, syndicates, slots, decrypted JSON export
+- **Overview**: tracked-item widgets (pick any resource, e.g. Moonflesh, set an optional goal, drag or Alt+←/→ to reorder; saved in `data/settings.json`), MR, currencies, forma, foundry timers, boosters, last mission, focus, intrinsics, syndicates, slots, decrypted JSON export
 - **Equipment**: every owned frame/weapon/companion with rank, forma, mastered state
 - **Mastery**: every masterable item with status, ownership, mastery XP left; CSV export
 - **Relics**: owned relics by era/refinement/vault status with drop tables and which rewards you already own
